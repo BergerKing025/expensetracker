@@ -21,14 +21,14 @@
   color-scheme: light dark;
   --bg:#EDF0F5; --surface:#FFFFFF; --ink:#18212F; --muted:#66718A;
   --line:#DCE1EB; --line-strong:#C3CBDA;
-  --a:#1B8486; --b:#B03F79; --ok:#2F7D4F; --danger:#C0392B;
+  --a:#1B8486; --b:#B03F79; --ok:#2F7D4F; --danger:#C0392B; --warn:#8F5600;
   --a-ink:var(--bg); --b-ink:var(--bg);
 }
 @media (prefers-color-scheme: dark){
   :root{
     --bg:#121821; --surface:#1B2330; --ink:#EEF2F8; --muted:#97A3BA;
     --line:#2A3445; --line-strong:#3A475C;
-    --a:#4FC3C3; --b:#E27AAE; --ok:#6CC28E; --danger:#FF7B6B;
+    --a:#4FC3C3; --b:#E27AAE; --ok:#6CC28E; --danger:#FF7B6B; --warn:#F0B45A;
   }
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -90,6 +90,17 @@ button{font:inherit;color:inherit}
 .amt{text-align:right}
 .total{font-weight:600}
 .eff{font-size:14px;margin-top:1px}
+.dup-tag{font-size:13px;font-weight:600;color:var(--warn);margin-top:2px}
+.dup-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;margin:0 0 18px;padding:13px 14px;border:1.5px solid var(--warn);border-radius:14px;background:var(--surface);font-weight:600;text-align:left;cursor:pointer}
+.dup-bar span:last-child{color:var(--warn)}
+.dup-note{border:1.5px solid var(--warn);border-radius:12px;padding:12px 14px;font-size:15px;margin:0 0 14px}
+.dup-note b{color:var(--warn)}
+.dup-note .chip{display:block;margin-top:10px}
+.dup-pair{border:1px solid var(--line-strong);border-radius:16px;padding:2px 14px 14px;margin-bottom:14px}
+.dup-item{display:grid;grid-template-columns:auto 1fr auto;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+.dup-item .desc{white-space:normal;overflow-wrap:anywhere}
+.dup-item .chip{margin-top:6px;color:var(--danger);border-color:var(--danger)}
+.dup-pair>.btn{margin-top:12px;padding:12px 10px;font-size:16px}
 .empty{text-align:center;color:var(--muted);padding:34px 20px}
 .empty b{display:block;color:var(--ink);font-size:19px;margin-bottom:4px}
 
@@ -284,6 +295,29 @@ function catMeta(id) {
 const catTag = it => { const c = it.cat ? catAny(it.cat) : null; return c ? `<span class="cdot" style="background:${esc(c.color)}"></span>${esc(c.name)} · ` : ''; };
 // How much of a purchase belongs to one person (what they are responsible for).
 function shareOf(it, person) { const e = effect(it); return person === it.paidBy ? it.amount - e.amt : e.amt; }
+
+/* ---------- possible duplicates ---------- */
+// Two purchases are a possible duplicate when the totals match exactly and the dates are at most this many days apart.
+// Description and payer are ignored on purpose: two people logging the same receipt often word it differently.
+const DUP_DAYS = 3;
+const looksSame = (a, b) => a.amount === b.amount && Math.abs(Math.round((parseDate(a.date) - parseDate(b.date)) / 864e5)) <= DUP_DAYS;
+// "Keep both" is stored as its own item (type 'notdup') with an id built from the pair, so it syncs to both phones,
+// can't be overwritten by an edit to either purchase, and is identical if both people dismiss the same pair.
+const pairId = (a, b) => 'notdup-' + [a, b].sort().join('_');
+function dupPairs() {
+  const kept = new Set(active().filter(i => i.type === 'notdup').map(i => i.id)), byAmount = new Map(), out = [];
+  for (const it of expenses().sort((x, y) => x.createdAt - y.createdAt)) {
+    const same = byAmount.get(it.amount) || [];
+    for (const o of same) if (looksSame(o, it) && !kept.has(pairId(o.id, it.id))) out.push([o, it]);
+    same.push(it); byAmount.set(it.amount, same);
+  }
+  return out.sort((x, y) => (y[1].date > x[1].date ? 1 : y[1].date < x[1].date ? -1 : y[1].createdAt - x[1].createdAt));
+}
+function keepBoth(a, b) {
+  const id = pairId(a, b), now = Date.now();
+  if (!findItem(id)) data.items.push({ id, type: 'notdup', createdAt: now, updatedAt: now, by: cfg.me });
+}
+const dupLine = it => `${esc(it.desc)}, ${fmt(it.amount)}, ${shortDate(it.date)}, paid by ${esc(name(it.paidBy))}`;
 let syncTimer;
 const scheduleSync = () => { clearTimeout(syncTimer); syncTimer = setTimeout(sync, 700); };
 // Newest-change-wins merging compares updatedAt, so an edit must always be newer than the version it replaces,
@@ -552,6 +586,7 @@ const bind = {
     $('#settle').onclick = openSettle;
     $('#pill').onclick = () => toast(status.state === 'error' ? status.msg : status.at ? 'Last synced ' + new Date(status.at).toLocaleTimeString(LOCALE, { hour: 'numeric', minute: '2-digit' }) : 'Syncing…');
     $('#list').onclick = e => {
+      if (e.target.closest('[data-dups]')) { openDups(); return; }
       const r = e.target.closest('[data-id]'); if (!r) return;
       const it = data.items.find(i => i.id === r.dataset.id);
       if (it) it.type === 'settlement' ? openSettlement(it.id) : openExpense(it.id);
@@ -600,7 +635,8 @@ function renderMain() {
     $('#list').innerHTML = `<div class="empty"><b>No purchases yet</b>Tap “Add purchase” to log the first one.</div>`;
     return;
   }
-  let html = '', curMonth = '';
+  const pairs = dupPairs(), flagged = new Set(pairs.flat().map(i => i.id));
+  let html = pairs.length ? `<button type="button" class="dup-bar" data-dups><span>${pairs.length} possible duplicate${pairs.length === 1 ? '' : 's'}</span><span>Review</span></button>` : '', curMonth = '';
   for (const it of items) {
     const m = monthLabel(it.date);
     if (m !== curMonth) { if (curMonth) html += '</div>'; html += `<h3 class="month">${esc(m)}</h3><div class="group">`; curMonth = m; }
@@ -614,7 +650,7 @@ function renderMain() {
       const effTxt = e.amt ? `<div class="eff" style="color:${color(e.to)}">${esc(name(e.from))} owes ${fmt(e.amt)}</div>` : `<div class="eff meta">no one owes</div>`;
       html += `<button class="row ${it.createdAt <= last ? 'settled' : ''}" data-id="${it.id}">
         <span class="avatar" style="${avatarStyle(it.paidBy)}">${esc(initial(it.paidBy))}</span>
-        <div style="min-width:0"><div class="desc">${esc(it.desc)}</div><div class="meta">${catTag(it)}${shortDate(it.date)}</div></div>
+        <div style="min-width:0"><div class="desc">${esc(it.desc)}</div><div class="meta">${catTag(it)}${shortDate(it.date)}</div>${flagged.has(it.id) ? '<div class="dup-tag">Possible duplicate</div>' : ''}</div>
         <div class="amt"><div class="total">${fmt(it.amount)}</div>${effTxt}</div></button>`;
     }
   }
@@ -723,8 +759,10 @@ function openExpense(id) {
     const list = cur && cur.deleted ? [...categories(), cur] : categories();
     return '<option value="">No category</option>' + list.map(c => `<option value="${esc(c.id)}">${esc(c.name)}${c.deleted ? ' (removed)' : ''}</option>`).join('') + '<option value="__new">+ New category…</option>';
   };
+  const exDups = ex ? dupPairs().filter(p => p.some(i => i.id === ex.id)).map(p => p.find(i => i.id !== ex.id)) : [];
   const sh = openSheet(`
     <h2>${ex ? 'Edit purchase' : 'Add purchase'}</h2>
+    ${exDups.length ? `<div class="dup-note"><b>Possible duplicate of</b>${exDups.map(i => `<div>${dupLine(i)}</div>`).join('')}<button type="button" class="chip" id="x-review">Review</button></div>` : ''}
     <div class="field"><label for="x-desc">What was it for?</label><input id="x-desc" type="text" autocomplete="off" autocapitalize="sentences" value="${esc(f.desc)}"></div>
     <div class="field"><label for="x-amt">Total amount</label><div class="money"><span>$</span><input id="x-amt" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(f.amount)}"></div></div>
     <div class="two">
@@ -742,13 +780,26 @@ function openExpense(id) {
       </div>
     </div>
     <div class="preview" id="x-prev"></div>
+    <div class="dup-note" id="x-dup" role="status" hidden></div>
     <p class="error" id="x-err"></p>
     <div class="stack">
       <button class="btn" id="x-save">${ex ? 'Save changes' : 'Add purchase'}</button>
       ${ex ? '<button class="btn danger" id="x-del">Delete purchase</button>' : ''}
     </div>`);
 
+  if (exDups.length) $('#x-review').onclick = openDups;
+  // While adding, warn as soon as the amount and date match something already logged. It never blocks saving.
+  let shown = [];
+  const checkDup = () => {
+    if (ex) return;
+    const amount = parseAmount(f.amount);
+    shown = amount && f.date ? expenses().filter(i => looksSame(i, { amount, date: f.date })) : [];
+    $('#x-dup').hidden = !shown.length;
+    $('#x-dup').innerHTML = shown.length ? `<b>Already logged?</b>${shown.map(i => `<div>${dupLine(i)}</div>`).join('')}` : '';
+    $('#x-save').textContent = shown.length ? 'Add anyway' : 'Add purchase';
+  };
   const prev = () => {
+    checkDup();
     const amount = parseAmount(f.amount);
     const el = $('#x-prev');
     $('#x-share-lbl').textContent = `${name(1 - f.paidBy)}'s share of the total`;
@@ -770,7 +821,7 @@ function openExpense(id) {
   $('#x-desc').oninput = e => f.desc = e.target.value;
   $('#x-amt').oninput = e => { f.amount = e.target.value; prev(); };
   $('#x-share').oninput = e => { f.share = e.target.value; prev(); };
-  $('#x-date').onchange = e => f.date = e.target.value;
+  $('#x-date').onchange = e => { f.date = e.target.value; checkDup(); };
   $('#x-cat').value = f.cat;
   $('#x-cat').onchange = e => { f.cat = e.target.value; $('#x-newwrap').hidden = f.cat !== '__new'; if (f.cat === '__new') setTimeout(() => $('#x-newcat') && $('#x-newcat').focus(), 60); };
   bindSeg('x-paid', v => { f.paidBy = Number(v); prev(); });
@@ -808,7 +859,11 @@ function openExpense(id) {
       const cur = findItem(ex.id);
       if (!cur || cur.deleted) { closeSheet(); toast('This purchase was deleted, so nothing was changed.'); render(); return; }
       Object.assign(cur, fields, { updatedAt: stamp(cur) });
-    } else data.items.push({ id: uid(), type: 'expense', ...fields, createdAt: now, updatedAt: now, by: cfg.me });
+    } else {
+      const id = uid();
+      data.items.push({ id, type: 'expense', ...fields, createdAt: now, updatedAt: now, by: cfg.me });
+      shown.forEach(i => keepBoth(i.id, id));   // they saw the warning and tapped "Add anyway", so don't flag it again
+    }
     persist(); closeSheet(); render(); sync();
   };
   if (ex) armConfirm($('#x-del'), 'Tap again to delete', () => {
@@ -816,6 +871,36 @@ function openExpense(id) {
     if (cur) { cur.deleted = true; cur.updatedAt = stamp(cur); }
     persist(); closeSheet(); render(); sync();
   });
+}
+
+function openDups() {
+  const last = lastSettledAt();
+  openSheet('<div class="compact"><h2>Possible duplicates</h2><div id="dp-list"></div></div>');
+  const save = () => { persist(); render(); scheduleSync(); draw(); };
+  const item = it => {
+    const e = effect(it), added = it.by === 0 || it.by === 1 ? `Added by ${esc(name(it.by))}` : '';
+    return `<div class="dup-item"><span class="avatar" style="${avatarStyle(it.paidBy)}">${esc(initial(it.paidBy))}</span>
+      <div style="min-width:0"><div class="desc">${esc(it.desc)}</div>
+        <div class="meta">${catTag(it)}${shortDate(it.date)} · Paid by ${esc(name(it.paidBy))}</div>
+        <div class="meta">${[added, e.amt ? `${esc(name(e.from))} owes ${fmt(e.amt)}` : 'No one owes', it.createdAt <= last ? 'Settled' : ''].filter(Boolean).join(' · ')}</div></div>
+      <div class="amt"><div class="total">${fmt(it.amount)}</div><button type="button" class="chip" data-del="${esc(it.id)}">Delete</button></div></div>`;
+  };
+  const draw = () => {
+    const box = $('#dp-list'), pairs = dupPairs(); if (!box) return;
+    if (!pairs.length) { closeSheet(); toast('No possible duplicates left.'); return; }
+    box.innerHTML = `<p class="note">These have the same total and are within ${DUP_DAYS} days of each other. Delete the extra one, or keep both.</p>
+      ${pairs.flat().some(i => i.createdAt <= last) ? '<p class="note">Deleting a purchase marked Settled changes your current balance, because it was already paid for.</p>' : ''}
+      ${pairs.map((p, i) => `<div class="dup-pair">${p.map(item).join('')}<button type="button" class="btn ghost" data-keep="${i}">Keep both</button></div>`).join('')}
+      ${pairs.length > 1 ? '<button type="button" class="textbtn" id="dp-all">Keep all of these</button>' : ''}`;
+    box.querySelectorAll('[data-keep]').forEach(b => b.onclick = () => { const [x, y] = pairs[b.dataset.keep]; keepBoth(x.id, y.id); save(); });
+    box.querySelectorAll('[data-del]').forEach(b => armConfirm(b, 'Sure?', () => {
+      const cur = findItem(b.dataset.del);
+      if (cur) { cur.deleted = true; cur.updatedAt = stamp(cur); }
+      save();
+    }));
+    if (pairs.length > 1) armConfirm($('#dp-all'), 'Tap again to keep all', () => { pairs.forEach(([x, y]) => keepBoth(x.id, y.id)); save(); });
+  };
+  draw();
 }
 
 function openSettle() {
