@@ -93,6 +93,7 @@ button{font:inherit;color:inherit}
 .dup-tag{font-size:13px;font-weight:600;color:var(--warn);margin-top:2px}
 .dup-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;margin:0 0 18px;padding:13px 14px;border:1.5px solid var(--warn);border-radius:14px;background:var(--surface);font-weight:600;text-align:left;cursor:pointer}
 .dup-bar span:last-child{color:var(--warn)}
+.dup-bar.plain{border-color:var(--line-strong)} .dup-bar.plain span:last-child{color:var(--ink);text-decoration:underline}
 .dup-note{border:1.5px solid var(--warn);border-radius:12px;padding:12px 14px;font-size:15px;margin:0 0 14px}
 .dup-note b{color:var(--warn)}
 .dup-note .chip{display:block;margin-top:10px}
@@ -101,6 +102,11 @@ button{font:inherit;color:inherit}
 .dup-item .desc{white-space:normal;overflow-wrap:anywhere}
 .dup-item .chip{margin-top:6px;color:var(--danger);border-color:var(--danger)}
 .dup-pair>.btn{margin-top:12px;padding:12px 10px;font-size:16px}
+.compact .money input[type=text]{padding-left:30px}
+.im-amt{font-size:42px;font-weight:700;letter-spacing:-.03em;line-height:1.1}
+.im-sample{display:grid;grid-template-columns:54px 1fr auto;gap:10px;font-size:15px;padding:7px 0;border-top:1px solid var(--line)}
+.im-sample span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.im-foot{display:flex;justify-content:space-between;margin-top:14px}
 .empty{text-align:center;color:var(--muted);padding:34px 20px}
 .empty b{display:block;color:var(--ink);font-size:19px;margin-bottom:4px}
 
@@ -308,7 +314,7 @@ function dupPairs() {
   const kept = new Set(active().filter(i => i.type === 'notdup').map(i => i.id)), byAmount = new Map(), out = [];
   for (const it of expenses().sort((x, y) => x.createdAt - y.createdAt)) {
     const same = byAmount.get(it.amount) || [];
-    for (const o of same) if (looksSame(o, it) && !kept.has(pairId(o.id, it.id))) out.push([o, it]);
+    for (const o of same) if (looksSame(o, it) && !(o.batch && o.batch === it.batch) && !kept.has(pairId(o.id, it.id))) out.push([o, it]);
     same.push(it); byAmount.set(it.amount, same);
   }
   return out.sort((x, y) => (y[1].date > x[1].date ? 1 : y[1].date < x[1].date ? -1 : y[1].createdAt - x[1].createdAt));
@@ -587,6 +593,7 @@ const bind = {
     $('#pill').onclick = () => toast(status.state === 'error' ? status.msg : status.at ? 'Last synced ' + new Date(status.at).toLocaleTimeString(LOCALE, { hour: 'numeric', minute: '2-digit' }) : 'Syncing…');
     $('#list').onclick = e => {
       if (e.target.closest('[data-dups]')) { openDups(); return; }
+      if (e.target.closest('[data-import]')) { openImportReview(); return; }
       const r = e.target.closest('[data-id]'); if (!r) return;
       const it = data.items.find(i => i.id === r.dataset.id);
       if (it) it.type === 'settlement' ? openSettlement(it.id) : openExpense(it.id);
@@ -632,11 +639,12 @@ function renderMain() {
   // list
   const items = ledgerItems().sort((x, y) => (y.date > x.date ? 1 : y.date < x.date ? -1 : y.createdAt - x.createdAt));
   if (!items.length) {
-    $('#list').innerHTML = `<div class="empty"><b>No purchases yet</b>Tap “Add purchase” to log the first one.</div>`;
+    $('#list').innerHTML = (importLeft() ? `<button type="button" class="dup-bar plain" data-import><span>${importLeft()} left to review</span><span>Continue</span></button>` : '') + `<div class="empty"><b>No purchases yet</b>Tap “Add purchase” to log the first one, or import a file from your bank.</div>`;
     return;
   }
   const pairs = dupPairs(), flagged = new Set(pairs.flat().map(i => i.id));
   let html = pairs.length ? `<button type="button" class="dup-bar" data-dups><span>${pairs.length} possible duplicate${pairs.length === 1 ? '' : 's'}</span><span>Review</span></button>` : '', curMonth = '';
+  if (importLeft()) html = `<button type="button" class="dup-bar plain" data-import><span>${importLeft()} imported purchase${importLeft() === 1 ? '' : 's'} left to review</span><span>Continue</span></button>` + html;
   for (const it of items) {
     const m = monthLabel(it.date);
     if (m !== curMonth) { if (curMonth) html += '</div>'; html += `<h3 class="month">${esc(m)}</h3><div class="group">`; curMonth = m; }
@@ -784,9 +792,10 @@ function openExpense(id) {
     <p class="error" id="x-err"></p>
     <div class="stack">
       <button class="btn" id="x-save">${ex ? 'Save changes' : 'Add purchase'}</button>
-      ${ex ? '<button class="btn danger" id="x-del">Delete purchase</button>' : ''}
+      ${ex ? '<button class="btn danger" id="x-del">Delete purchase</button>' : `<button class="btn ghost" id="x-import">${importLeft() ? 'Continue import' : 'Import from CSV or Excel'}</button>`}
     </div>`);
 
+  if (!ex) $('#x-import').onclick = pickImport;
   if (exDups.length) $('#x-review').onclick = openDups;
   // While adding, warn as soon as the amount and date match something already logged. It never blocks saving.
   let shown = [];
@@ -1094,6 +1103,344 @@ function openCatManager() {
   $('#cm-new').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); add(); } };
 }
 
+/* ---------- import from a bank file ---------- */
+// CSV and .xlsx files are read entirely on this phone; the file itself is never uploaded.
+// Every reviewed row is remembered by a short code (rowKey) inside an item of type 'vetted', one per import, so both
+// phones know it was handled. The codes don't include the description, so skipped personal purchases aren't listed anywhere.
+const IMPORT_KEY = 'evenly.import';                       // an unfinished review, kept on this phone only
+let imp = load(IMPORT_KEY, null);
+const saveImp = () => { try { imp ? localStorage.setItem(IMPORT_KEY, JSON.stringify(imp)) : localStorage.removeItem(IMPORT_KEY); } catch {} };
+const normDesc = s => String(s).toUpperCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+function hash53(s) {
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
+function vettedKeys() {
+  const s = new Set();
+  for (const it of active()) {
+    if (it.type === 'vetted') it.keys.split(' ').forEach(k => k && s.add(k));
+    else if (it.type === 'expense' && it.imp) s.add(it.imp);
+  }
+  return s;
+}
+function setVetted(key, on) {
+  let v = findItem(imp.batch);
+  if (!v) { if (!on) return; const now = Date.now(); v = { id: imp.batch, type: 'vetted', keys: '', createdAt: now, updatedAt: now, by: cfg.me }; data.items.push(v); }
+  const ks = new Set(v.keys.split(' ').filter(Boolean)); on ? ks.add(key) : ks.delete(key);
+  v.keys = [...ks].join(' '); v.updatedAt = stamp(v);
+}
+
+function parseCSV(text) {
+  text = text.replace(/^\ufeff/, '');
+  const run = (delim, limit) => {
+    const rows = []; let row = [], cell = '', q = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (q) { if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += c; }
+      else if (c === '"' && !cell.trim()) { q = true; cell = ''; }
+      else if (c === delim) { row.push(cell); cell = ''; }
+      else if (c === '\n' || c === '\r') {
+        if (c === '\r' && text[i + 1] === '\n') i++;
+        row.push(cell); rows.push(row); row = []; cell = '';
+        if (limit && rows.length >= limit) return rows;
+      } else cell += c;
+    }
+    if (cell || row.length) { row.push(cell); rows.push(row); }
+    return rows;
+  };
+  const cells = d => run(d, 30).reduce((n, r) => n + r.length - 1, 0);
+  return run([',', ';', '\t'].reduce((a, b) => cells(b) > cells(a) ? b : a));
+}
+// Minimal .xlsx reader: an .xlsx is a zip of XML files, and we only need the cell values.
+async function parseXLSX(buf) {
+  const u = new Uint8Array(buf), v = new DataView(buf), files = {};
+  let e = u.length - 22; while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('This Excel file looks damaged.');
+  let p = v.getUint32(e + 16, true);
+  for (let n = v.getUint16(e + 10, true); n > 0; n--) {
+    const nl = v.getUint16(p + 28, true), nm = new TextDecoder().decode(u.subarray(p + 46, p + 46 + nl));
+    files[nm] = { method: v.getUint16(p + 10, true), size: v.getUint32(p + 20, true), at: v.getUint32(p + 42, true) };
+    p += 46 + nl + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+  }
+  const xml = async nm => {
+    const f = files[nm]; if (!f) return null;
+    const s = f.at + 30 + v.getUint16(f.at + 26, true) + v.getUint16(f.at + 28, true);
+    let body = new Blob([u.subarray(s, s + f.size)]).stream();
+    if (f.method === 8) body = body.pipeThrough(new DecompressionStream('deflate-raw'));
+    return new DOMParser().parseFromString(await new Response(body).text(), 'application/xml');
+  };
+  const tags = (n, t) => [...n.getElementsByTagNameNS('*', t)];
+  const text = n => tags(n, 't').filter(t => t.parentNode.localName !== 'rPh').map(t => t.textContent).join('');
+  const sheets = Object.keys(files).filter(n => /^xl\/worksheets\/[^/]+\.xml$/.test(n));
+  if (!sheets.length) throw new Error('No spreadsheet found in this file. Export it as .xlsx or .csv and try again.');
+  const ss = await xml('xl/sharedStrings.xml'), shared = ss ? tags(ss, 'si').map(text) : [];
+  const wb = await xml('xl/workbook.xml'), pr = wb && tags(wb, 'workbookPr')[0];
+  const shift = pr && /^(1|true)$/.test(pr.getAttribute('date1904') || '') ? 1462 : 0;
+  let best = [];
+  for (const nm of sheets) {
+    const rows = tags(await xml(nm), 'row').map(r => {
+      const out = [];
+      tags(r, 'c').forEach((c, i) => {
+        const ref = (c.getAttribute('r') || '').replace(/\d+/g, '');
+        const col = ref ? [...ref].reduce((a, ch) => a * 26 + ch.charCodeAt(0) - 64, 0) - 1 : i;
+        const t = c.getAttribute('t'), val = tags(c, 'v')[0]?.textContent ?? '';
+        out[col] = t === 's' ? shared[Number(val)] ?? '' : t === 'inlineStr' ? text(c) : t === 'e' ? '' : val;
+      });
+      return Array.from(out, x => x ?? '');
+    });
+    if (rows.length > best.length) best = rows;
+  }
+  best.shift1904 = shift;
+  return best;
+}
+async function readTable(file) {
+  if (file.size > 10e6) throw new Error('This file is too large. Export a shorter date range and try again.');
+  const buf = await file.arrayBuffer(), h = new Uint8Array(buf.slice(0, 4));
+  if (h[0] === 0x50 && h[1] === 0x4b) {
+    if (!('DecompressionStream' in window)) throw new Error('This phone needs a newer iOS version to read Excel files. Save the file as CSV and try again.');
+    return parseXLSX(buf);
+  }
+  if (h[0] === 0xd0 && h[1] === 0xcf) throw new Error('This is an older .xls file. Save it as .xlsx or .csv and try again.');
+  if (h[0] === 0x25 && h[1] === 0x50) throw new Error('This is a PDF. Download the CSV or Excel version from your bank instead.');
+  let t = new TextDecoder((h[0] === 0xff && h[1] === 0xfe) ? 'utf-16le' : 'utf-8').decode(buf);
+  if (t.includes('\ufffd')) t = new TextDecoder('windows-1252').decode(buf);
+  return parseCSV(t);
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+function readDate(s, dayFirst, shift) {
+  s = String(s ?? '').trim();
+  let m, y, mo, d;
+  if ((m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)/)) || (m = s.match(/^(20\d\d)(\d\d)(\d\d)$/))) [, y, mo, d] = m;
+  else if ((m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})(?!\d)/))) { [, mo, d, y] = m; if (dayFirst) [mo, d] = [d, mo]; }
+  else if ((m = s.match(/^(?:[a-z]{3,9},?\s+)?([a-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})/i))) { mo = MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()) + 1; d = m[2]; y = m[3]; }
+  else if ((m = s.match(/^(\d{1,2})[-\s]([a-z]{3,9})\.?[-\s,]+(\d{4}|\d{2})(?!\d)/i))) { d = m[1]; mo = MONTHS.indexOf(m[2].slice(0, 3).toLowerCase()) + 1; y = m[3]; }
+  else if (/^\d{5}(\.\d+)?$/.test(s) && +s > 30000 && +s < 80000) {   // Excel stores dates as a day count
+    const x = new Date(Date.UTC(1899, 11, 30) + (Math.floor(+s) + (shift || 0)) * 864e5); y = x.getUTCFullYear(); mo = x.getUTCMonth() + 1; d = x.getUTCDate();
+  } else return null;
+  y = +y; mo = +mo; d = +d; if (y < 100) y += 2000;
+  const x = new Date(y, mo - 1, d);
+  if (!mo || x.getMonth() !== mo - 1 || x.getDate() !== d) return null;
+  return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+// Signed cents, or null when the cell isn't an amount.
+function readMoney(s) {
+  s = String(s ?? '').trim().replace(/[\u2212\u2013]/g, '-');
+  if (/^-?\d+(\.\d+)?(e[-+]?\d+)?$/i.test(s)) return Math.round(Number(s) * 100);
+  const neg = /^\(.*\)$/.test(s) || /-/.test(s) || /\bCR$/i.test(s);
+  let t = s.replace(/\b(USD|CR|DR)\b/gi, '').replace(/[()\s$€£+-]/g, '');
+  if (!/^[\d.,]+$/.test(t) || !/\d/.test(t)) return null;
+  t = /,\d{1,2}$/.test(t) ? t.replace(/\./g, '').replace(',', '.') : t.replace(/,/g, '');
+  const n = Number(t); return isFinite(n) ? Math.round(n * 100) * (neg ? -1 : 1) : null;
+}
+const COLS = {
+  date: [/^(transaction|trans\.?|purchase) ?date/i, /^date$/i, /date/i],
+  desc: [/^description$/i, /^merchant/i, /^payee/i, /description/i, /^name$/i, /^(details|memo|narrative|transaction)$/i],
+  amount: [/^amount$/i, /^(transaction )?amount\b(?! owed)/i, /^total$/i, /debit|withdrawal|money out|paid out/i, /amount(?! owed)/i],
+  cat: [/^category$/i, /category/i]
+};
+function detectColumns(rows) {
+  const pick = (r, k) => { for (const re of COLS[k]) { const i = r.findIndex(c => re.test(String(c).trim())); if (i >= 0) return i; } return -1; };
+  for (let h = 0; h < Math.min(rows.length, 40); h++) {
+    const r = rows[h], date = pick(r, 'date'), amount = pick(r, 'amount');
+    if (date >= 0 && amount >= 0 && date !== amount && !readDate(r[date])) return { head: h, date, amount, desc: pick(r, 'desc'), cat: pick(r, 'cat') };
+  }
+  // No header row: work it out from what the columns contain.
+  const body = rows.slice(0, 60).filter(r => r.length > 1), n = Math.max(0, ...body.map(r => r.length));
+  const top = f => { let b = -1, bs = 0; for (let i = 0; i < n; i++) { const s = f(i); if (s > bs) { bs = s; b = i; } } return b; };
+  const date = top(i => body.filter(r => /\D/.test(r[i] || '') && readDate(r[i])).length);
+  const amount = top(i => i === date ? 0 : body.filter(r => /\.\d/.test(r[i] || '') && readMoney(r[i]) !== null).length);
+  const desc = top(i => i === date || i === amount ? 0 : body.reduce((a, r) => a + String(r[i] || '').replace(/[^a-z]/gi, '').length, 0));
+  return { head: -1, date, amount, desc, cat: -1 };
+}
+const CAT_HINTS = [['eating-out', /dining|restaurant|food & drink|food and drink|coffee|fast food/i], ['groceries', /grocer|supermarket/i], ['transport', /gas|fuel|automotive|transport|parking|taxi|rideshare/i],
+  ['travel', /travel|airline|hotel|lodging/i], ['entertainment', /entertain|streaming|movies/i], ['bills', /bill|utilit|phone|internet|insurance/i], ['home', /home|furnish/i], ['shopping', /shopping|merchandise|department|clothing/i]];
+function guessCat(desc, fileCat) {
+  const key = s => normDesc(s).replace(/\d+/g, '').replace(/\s+/g, ' ').trim(), k = key(desc), cats = categories();
+  const prior = expenses().filter(i => i.cat && key(i.rawDesc || i.desc) === k).sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  if (prior && cats.some(c => c.id === prior.cat)) return prior.cat;
+  if (!fileCat) return '';
+  const same = cats.find(c => c.name.toLowerCase() === fileCat.toLowerCase()); if (same) return same.id;
+  const hint = CAT_HINTS.find(([, re]) => re.test(fileCat));
+  return hint && cats.some(c => c.id === 'cat-' + hint[0]) ? 'cat-' + hint[0] : '';
+}
+// Turn the raw table into purchases. The sign most rows share is taken to be "money spent" unless the person says otherwise.
+function buildRows(table, col, sign, payer) {
+  const body = table.slice(col.head + 1).filter(r => r.some(c => String(c).trim()));
+  const dayFirst = body.some(r => { const m = String(r[col.date] ?? '').trim().match(/^(\d{1,2})[-/.]\d{1,2}[-/.]\d{2,4}/); return m && +m[1] > 12; });
+  const isDebit = col.head >= 0 && /debit|withdrawal|money out|paid out/i.test(table[col.head][col.amount] || '');
+  const all = [], seen = {}; let unread = 0;
+  for (const r of body) {
+    const date = readDate(r[col.date], dayFirst, table.shift1904), amount = readMoney(r[col.amount]);
+    if (!date || amount === null) { if (date && isDebit && !String(r[col.amount] ?? '').trim()) all.push({ credit: true }); else unread++; continue; }
+    if (amount) all.push({ date, signed: amount, desc: String(r[col.desc] ?? '').replace(/\s+/g, ' ').trim() || 'Purchase', fileCat: String(r[col.cat] ?? '').trim() });
+  }
+  const neg = all.filter(r => r.signed < 0).length, pos = all.filter(r => r.signed > 0).length;
+  const s = sign || (neg > pos ? '-' : '+');
+  const rows = all.filter(r => s === '-' ? r.signed < 0 : r.signed > 0).map(r => {
+    const amount = Math.abs(r.signed), base = [payer, r.date, amount, normDesc(r.desc)].join('|');
+    seen[base] = (seen[base] || 0) + 1;                    // two identical coffees on one day stay two rows
+    return { date: r.date, amount, desc: r.desc, fileCat: r.fileCat, key: hash53(base + '|' + seen[base]) };
+  }).sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : 0);
+  return { rows, out: all.length - rows.length, unread, sign: s, mixed: neg > 0 && pos > 0 };
+}
+
+function pickImport() {
+  if (imp) { openImportReview(); return; }
+  const i = document.createElement('input'); i.type = 'file';
+  i.accept = '.csv,.tsv,.txt,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel';
+  i.style.display = 'none'; document.body.appendChild(i);
+  i.onchange = async () => {
+    const file = i.files[0]; i.remove(); if (!file) return;
+    try {
+      const table = await readTable(file);
+      if (!table.some(r => r.length > 1)) throw new Error('No table of purchases found in this file.');
+      openImportSetup(file.name, table);
+    } catch (e) { toast(e.message || 'That file could not be read.'); }
+  };
+  i.click();
+}
+
+function openImportSetup(fname, table) {
+  const col = detectColumns(table), width = Math.max(...table.map(r => r.length));
+  let payer = cfg.me, sign = '', redo = false;
+  const first = table[col.head + 1] || [];
+  const label = i => (col.head >= 0 && String(table[col.head][i] ?? '').trim()) || `Column ${i + 1}${first[i] ? ` (${String(first[i]).slice(0, 18)})` : ''}`;
+  const sel = (k, l) => `<div class="field"><label for="im-${k}">${l}</label><select id="im-${k}"><option value="-1">None</option>${Array.from({ length: width }, (_, i) => `<option value="${i}" ${col[k] === i ? 'selected' : ''}>${esc(label(i))}</option>`).join('')}</select></div>`;
+  openSheet(`<div class="compact">
+    <h2>Import purchases</h2>
+    <p class="note" style="overflow-wrap:anywhere">${esc(fname)}</p>
+    <div class="field"><div class="lbl">Whose card or account is this?</div>${segHTML('im-payer', [[0, name(0)], [1, name(1)]], payer)}</div>
+    <div class="field" id="im-signwrap"><div class="lbl">Purchases in this file are</div>${segHTML('im-sign', [['-', 'Negative (-)'], ['+', 'Positive (+)']], '')}</div>
+    <details id="im-cols" ${[col.date, col.amount, col.desc].some(i => i < 0) ? 'open' : ''}><summary>Columns</summary>
+      <div class="two">${sel('date', 'Date')}${sel('amount', 'Amount')}${sel('desc', 'Description')}${sel('cat', 'Category')}</div></details>
+    <div id="im-sum"></div>
+    <button class="btn" id="im-go"></button>
+    </div>`);
+  let built;
+  const draw = () => {
+    built = buildRows(table, col, sign, payer);
+    const vet = vettedKeys(), old = built.rows.filter(r => vet.has(r.key)).length, n = built.rows.length - (redo ? 0 : old);
+    $('#im-signwrap').hidden = !built.mixed;
+    document.querySelectorAll('#im-sign button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === built.sign));
+    const s = (k, one, many) => `${k} ${k === 1 ? one : many}`;
+    $('#im-sum').innerHTML = built.rows.length ? `
+      <div class="preview"><b>${s(n, 'purchase', 'purchases')} to review</b>
+        ${old ? `<div>${s(old, 'was', 'were')} already reviewed${redo ? ' and will be shown again' : ', so skipped'}</div>` : ''}
+        ${built.out ? `<div>${s(built.out, 'payment or refund', 'payments or refunds')} left out</div>` : ''}
+        ${built.unread ? `<div>${s(built.unread, 'row', 'rows')} without a date and amount ignored</div>` : ''}</div>
+      <div class="lbl note" style="margin-bottom:4px">Check that these look right</div>
+      ${built.rows.slice(0, 3).map(r => `<div class="im-sample"><span>${shortDate(r.date)}</span><span>${esc(r.desc)}</span><b>${fmt(r.amount)}</b></div>`).join('')}
+      ${old ? `<button type="button" class="chip" id="im-redo" style="margin:10px 0 0">${redo ? 'Skip reviewed ones' : 'Show reviewed ones again'}</button>` : ''}
+      <div style="height:14px"></div>`
+      : '<div class="preview">No purchases found. Check the columns.</div>';
+    if (old) $('#im-redo').onclick = () => { redo = !redo; draw(); };
+    $('#im-go').disabled = !n;
+    $('#im-go').textContent = n ? 'Start reviewing' : 'Nothing new to review';
+  };
+  bindSeg('im-payer', v => { payer = Number(v); draw(); });
+  bindSeg('im-sign', v => { sign = v; draw(); });
+  ['date', 'amount', 'desc', 'cat'].forEach(k => $('#im-' + k).onchange = e => { col[k] = Number(e.target.value); sign = ''; draw(); });
+  $('#im-go').onclick = () => {
+    const vet = vettedKeys();
+    imp = { batch: 'vetted-' + uid(), payer, redo, i: 0, added: 0, hist: [], claimed: [], keys: built.rows.map(r => r.key), rows: redo ? built.rows : built.rows.filter(r => !vet.has(r.key)) };
+    saveImp(); openImportReview();
+  };
+  draw();
+}
+
+// Purchases already in the tracker that could be this row. Leaves out ones that belong to a different row of the same file.
+function importMatches(row) {
+  const keys = new Set(imp.keys);
+  return expenses().filter(i => i.imp === row.key || (looksSame(i, row) && !imp.claimed.includes(i.id) && !(i.imp && keys.has(i.imp))));
+}
+const importLeft = () => imp ? imp.rows.length - imp.i : 0;
+
+function openImportReview() {
+  openSheet('<div class="compact" id="im"></div>');
+  const commit = () => { saveImp(); persist(); render(); clearTimeout(syncTimer); syncTimer = setTimeout(sync, 3000); draw(); };
+  const decide = (row, extra) => { setVetted(row.key, true); imp.hist.push({ i: imp.i, ...extra }); imp.i++; commit(); };
+  const undo = () => {
+    const h = imp.hist.pop(); if (!h) return;
+    imp.i = h.i; setVetted(imp.rows[h.i].key, false);
+    if (h.id) { const it = findItem(h.id); if (it && !it.deleted) { it.deleted = true; it.updatedAt = stamp(it); imp.added--; } }
+    if (h.claimed) imp.claimed = imp.claimed.filter(id => !h.claimed.includes(id));
+    commit();
+  };
+  const finish = () => { imp = null; saveImp(); closeSheet(); render(); sync(); };
+  const draw = () => {
+    const box = $('#im'); if (!box || !imp) return;
+    if (!imp.redo) { const vet = vettedKeys(); while (imp.i < imp.rows.length && vet.has(imp.rows[imp.i].key)) imp.i++; }   // handled on the other phone meanwhile
+    const row = imp.rows[imp.i], total = imp.rows.length;
+    const back = imp.hist.length ? '<button type="button" class="chip" id="im-back">Undo last</button>' : '<span></span>';
+    if (!row) {
+      box.innerHTML = `<h2>All done</h2><div class="preview"><b>${imp.added}</b> added to the tracker, <b>${imp.hist.length - imp.added}</b> skipped.</div>
+        <button type="button" class="btn" id="im-done">Finish</button><div class="im-foot">${back}</div>`;
+      $('#im-done').onclick = finish; if (imp.hist.length) $('#im-back').onclick = undo;
+      return;
+    }
+    const other = 1 - imp.payer, match = importMatches(row), cat = guessCat(row.desc, row.fileCat);
+    const f = { resp: other, unit: '$', share: '' };
+    box.innerHTML = `
+      <h2>${imp.i + 1} of ${total}</h2>
+      <div class="cbar" style="margin:0 0 14px"><i style="width:${(imp.i / total * 100).toFixed(1)}%;background:var(--ink)"></i></div>
+      <div class="im-amt">${fmt(row.amount)}</div>
+      <p class="note">${shortDate(row.date)} · Paid by ${esc(name(imp.payer))}</p>
+      ${match.length ? `<div class="dup-note"><b>Already in the tracker?</b>${match.map(i => `<div>${dupLine(i)}</div>`).join('')}<button type="button" class="chip" id="im-there">Yes, skip this one</button></div>` : ''}
+      <div class="field"><label for="im-name">Description</label><input id="im-name" type="text" autocomplete="off" value="${esc(row.desc)}"></div>
+      <div class="field"><label for="im-c">Category</label><select id="im-c"><option value="">No category</option>${categories().map(c => `<option value="${esc(c.id)}" ${c.id === cat ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
+      <div class="btn-row"><button type="button" class="btn ghost" id="im-skip">Not shared</button><button type="button" class="btn" id="im-split">Split 50/50</button></div>
+      <div id="im-more" hidden style="margin-top:14px">
+        <div class="field"><div class="lbl">Who is responsible?</div>${segHTML('im-resp', [[other, name(other)], [imp.payer, name(imp.payer)], ['custom', 'Custom']], f.resp)}</div>
+        <div class="field" id="im-cust" hidden><label for="im-share">${esc(name(other))}'s share of the total</label><div class="share-row">
+          <div class="money"><span id="im-unit">$</span><input id="im-share" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00"></div>
+          ${segHTML('im-units', [['$', '$'], ['%', '%']], '$').replace('class="seg"', 'class="seg unit"')}</div></div>
+        <div class="preview" id="im-prev"></div>
+        <button type="button" class="btn" id="im-add">Add purchase</button>
+      </div>
+      <p class="error" id="im-err"></p>
+      <div class="im-foot">${back}<button type="button" class="chip" id="im-other">Other split</button></div>
+      ${imp.hist.length ? '' : `<p class="note" style="margin:14px 0 0">“Not shared” purchases aren't added, and ${esc(name(other))} won't see them. You can close this and continue later.</p>`}`;
+    const add = resp => {
+      const desc = $('#im-name').value.trim(); let owed;
+      if (!desc) { $('#im-err').textContent = 'Add a short description.'; return; }
+      if (resp === 'custom') {
+        owed = customOwed(f, row.amount);
+        if (!f.share.trim()) { $('#im-err').textContent = `Enter ${name(other)}'s share.`; return; }
+        if (owed > row.amount) { $('#im-err').textContent = "The share can't be more than the total."; return; }
+      }
+      const now = Date.now(), id = uid();
+      // every look-alike is a different purchase: it's another row of this file, or was just shown and turned down
+      expenses().forEach(i => { if (looksSame(i, row) && i.batch !== imp.batch) keepBoth(i.id, id); });
+      data.items.push({ id, type: 'expense', desc, amount: row.amount, date: row.date, paidBy: imp.payer, resp, owed, cat: $('#im-c').value || undefined,
+        createdAt: now, updatedAt: now, by: cfg.me, imp: row.key, batch: imp.batch, rawDesc: desc !== row.desc ? row.desc : undefined });
+      imp.added++; decide(row, { id });
+    };
+    const prev = () => {
+      $('#im-cust').hidden = f.resp !== 'custom'; $('#im-unit').textContent = f.unit;
+      const owed = customOwed(f, row.amount), e = effect({ amount: row.amount, paidBy: imp.payer, resp: f.resp, owed });
+      $('#im-prev').innerHTML = f.resp === 'custom' && owed > row.amount ? "The share can't be more than the total."
+        : e.amt ? `<b>${esc(name(e.from))}</b> will owe <b>${esc(name(e.to))}</b> ${fmt(e.amt)}`
+        : f.resp === 'custom' ? `Enter ${esc(name(other))}'s share to see what they owe.` : `Added to the tracker, but no one owes anything.`;
+    };
+    if (match.length) $('#im-there').onclick = () => { const ids = match.slice(0, 1).map(i => i.id); imp.claimed.push(...ids); decide(row, { claimed: ids }); };
+    $('#im-skip').onclick = () => decide(row, {});
+    $('#im-split').onclick = () => add('split');
+    $('#im-add').onclick = () => add(f.resp);
+    $('#im-other').onclick = () => { $('#im-more').hidden = !$('#im-more').hidden; prev(); };
+    bindSeg('im-resp', v => { f.resp = v === 'custom' ? v : Number(v); prev(); });
+    bindSeg('im-units', v => { f.unit = v; prev(); });
+    $('#im-share').oninput = e => { f.share = e.target.value; prev(); };
+    if (imp.hist.length) $('#im-back').onclick = undo;
+    $('#im-err').textContent = '';
+    box.closest('.sheet').scrollTop = 0;
+  };
+  draw();
+}
+
 /* ---------- export ---------- */
 function csvCell(v) {
   let t = String(v ?? '');
@@ -1150,6 +1497,8 @@ function openSettings() {
       <button class="btn" id="st-save">Save names</button>
       <button class="btn ghost" id="st-sync">Sync now</button>
     </div>
+    <button class="btn ghost" id="st-import" style="margin-top:10px;padding:13px 10px;font-size:16px">${importLeft() ? 'Continue import' : 'Import from CSV or Excel'}</button>
+    ${importLeft() ? '<button class="textbtn" id="st-impdrop">Discard unfinished import</button>' : ''}
     <button class="btn ghost" id="st-export" style="margin-top:10px;padding:13px 10px;font-size:16px">Export expenses (CSV)</button>
     <button class="textbtn" id="st-out">Disconnect this phone</button>
     </div>`);
@@ -1170,8 +1519,10 @@ function openSettings() {
   };
   $('#st-sync').onclick = () => { closeSheet(); sync(); };
   $('#st-export').onclick = exportCSV;
+  $('#st-import').onclick = pickImport;
+  if (importLeft()) armConfirm($('#st-impdrop'), 'Tap again to discard', () => { imp = null; saveImp(); closeSheet(); render(); toast('Import discarded. Purchases you already reviewed are kept.'); });
   armConfirm($('#st-out'), 'Tap again to disconnect', () => {
-    localStorage.removeItem('evenly.cfg'); localStorage.removeItem('evenly.data');
+    localStorage.removeItem('evenly.cfg'); localStorage.removeItem('evenly.data'); imp = null; saveImp();
     cfg = null; data = { people: [], peopleAt: 0, colors: [null, null], colorsAt: [0, 0], items: [] }; closeSheet(); lastView = null; render();
     toast('Disconnected. Your data is still in the GitHub repository.');
   });
